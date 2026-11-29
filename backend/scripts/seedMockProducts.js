@@ -351,6 +351,8 @@ const main = async () => {
   } catch (err) {
     console.error("Seed failed:", err.message);
   } finally {
+    console.log("Waiting for background verdict generation to finish...");
+    await new Promise((resolve) => setTimeout(resolve, 20000));
     await mongoose.disconnect();
     process.exit(0);
   }

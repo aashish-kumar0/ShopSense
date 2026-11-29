@@ -1,11 +1,6 @@
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const { generateText } = require("./llm.service");
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-
-// Pass system instruction separately — this is the correct Gemini pattern
-const model = genAI.getGenerativeModel({
-  model: "gemini-2.5-flash",
-  systemInstruction: `You are a product category classifier for an Indian shopping app.
+const SYSTEM_INSTRUCTION = `You are a product category classifier for an Indian shopping app.
 Given a user's search query, return EXACTLY one word — the product category.
 
 Rules:
@@ -24,40 +19,24 @@ Examples:
 - "cetaphil moisturiser" → skincare
 - "nike shoes" → unknown
 
-Respond with ONLY the single word. No explanation. No punctuation.`,
-});
+Respond with ONLY the single word. No explanation. No punctuation.`;
+
 const VALID_CATEGORIES = ["food", "electronics", "skincare"];
 
 const detectCategory = async (query) => {
   try {
-    const result = await model.generateContent({
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: query }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0,
-        maxOutputTokens: 200,
-      },
-
-      // Disable safety filters — we're just doing category classification
-      // these filters block skincare ingredient names like niacinamide, retinol etc.
-      safetySettings: [
-        { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-        { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-        { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-      ],
+    const { text } = await generateText({
+      task: "categoryDetection",
+      system: SYSTEM_INSTRUCTION,
+      prompt: query,
+      temperature: 0,
+      maxTokens: 50,
     });
 
-    const raw = result.response.text().trim().toLowerCase().replace(/[^a-z]/g, "");
+    const raw = text.toLowerCase().replace(/[^a-z]/g, "");
 
-    // If empty, likely a safety filter block — log the feedback
     if (!raw) {
-      console.warn("[categoryDetection] Empty response — possible safety filter block for query:", query);
-      console.warn("[categoryDetection] Finish reason:", result.response.candidates?.[0]?.finishReason);
+      console.warn("[categoryDetection] Empty response for query:", query);
       return "unknown";
     }
 
@@ -65,9 +44,8 @@ const detectCategory = async (query) => {
 
     console.warn(`[categoryDetection] Unexpected response: "${raw}" for query: "${query}"`);
     return "unknown";
-
   } catch (err) {
-    console.error("[categoryDetection] Gemini call failed:", err.message);
+    console.error("[categoryDetection] LLM call failed:", err.message);
     return "unknown";
   }
 };

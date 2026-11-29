@@ -1,25 +1,17 @@
 // services/ai/verdict.service.js
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const { generateText } = require("./llm.service");
 const Verdict = require("../../models/Verdict");
 const computeSpecsHash = require("../../utils/specsHash");
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-
-const INPUT_COST_PER_TOKEN = 0.30 / 1_000_000;
-const OUTPUT_COST_PER_TOKEN = 2.50 / 1_000_000;
-
-const model = genAI.getGenerativeModel({
-  model: "gemini-2.5-flash",
-  systemInstruction: `You are a product reviewer for an Indian shopping app.
+const SYSTEM_INSTRUCTION = `You are a product reviewer for an Indian shopping app.
 Given a product's name and its specs/ingredients/nutrition, write a concise, objective verdict —
 2 to 4 sentences — on the product's quality based purely on those attributes.
 
 Rules:
 - Do not mention price, discounts, or platforms.
-- Do not invent specs that weren't provided.
+- Do not invent specs or claims that weren't provided.
 - Be direct and factual, not promotional.
-- Return ONLY the verdict text. No headers, no markdown, no preamble, no quotes around it.`,
-});
+- Return ONLY the verdict text. No headers, no markdown, no preamble, no quotes around it.`;
 
 function buildPrompt(product) {
   const base = `Product: ${product.name} (${product.brand}).`;
@@ -40,36 +32,6 @@ function buildPrompt(product) {
   return `${base} Specs: ${JSON.stringify(specs)}.`;
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function callGeminiWithRetry(prompt, retries = 3) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await model.generateContent({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.3, maxOutputTokens: 500 },
-        safetySettings: [
-          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-        ],
-      });
-    } catch (err) {
-      const is429 = err.message?.includes("429") || err.message?.includes("Too Many Requests");
-      if (is429 && attempt < retries) {
-        const waitMs = 13000;
-        console.warn(`[verdictGeneration] Rate limited, retrying in ${waitMs / 1000}s (attempt ${attempt + 1}/${retries})`);
-        await sleep(waitMs);
-        continue;
-      }
-      throw err;
-    }
-  }
-}
-
 async function generateAndSaveVerdict(product) {
   const specsHash = computeSpecsHash(product);
 
@@ -80,34 +42,34 @@ async function generateAndSaveVerdict(product) {
 
   const prompt = buildPrompt(product);
 
-  let verdictText, usage;
+  let result;
   try {
-    const result = await callGeminiWithRetry(prompt);
-    verdictText = result.response.text().trim();
-    usage = result.response.usageMetadata || {};
+    result = await generateText({
+      task: "verdict",
+      system: SYSTEM_INSTRUCTION,
+      prompt,
+      temperature: 0.3,
+      maxTokens: 500,
+    });
 
-    if (!verdictText) {
-      console.warn(`[verdictGeneration] Empty response for product ${product._id}. Finish reason:`, result.response.candidates?.[0]?.finishReason);
+    if (!result.text) {
+      console.warn(`[verdictGeneration] Empty response for product ${product._id}`);
       return existing || null;
     }
   } catch (err) {
-    console.error(`[verdictGeneration] Gemini call failed for product ${product._id}:`, err.message);
+    console.error(`[verdictGeneration] LLM call failed for product ${product._id}:`, err.message);
     return existing || null;
   }
 
-  const inputTokens = usage.promptTokenCount || 0;
-  const outputTokens = usage.candidatesTokenCount || 0;
-  const tokensUsed = usage.totalTokenCount || (inputTokens + outputTokens);
-  const estimatedCostUsd = (inputTokens * INPUT_COST_PER_TOKEN) + (outputTokens * OUTPUT_COST_PER_TOKEN);
-
+    console.log(`[verdictGeneration] Saved verdict for "${product.name}" (${result.model}, ${result.usage.totalTokens} tokens)`);
   return Verdict.findOneAndUpdate(
     { productId: product._id },
     {
-      verdictText,
+      verdictText: result.text,
       specsHash,
-      modelUsed: "gemini-2.5-flash",
-      tokensUsed,
-      estimatedCostUsd,
+      modelUsed: result.model,
+      tokensUsed: result.usage.totalTokens,
+      estimatedCostUsd: result.costUsd,
       generatedAt: new Date(),
     },
     { upsert: true, new: true }
